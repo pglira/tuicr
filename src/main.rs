@@ -19,7 +19,7 @@ use tuicr::handler::{
     handle_diff_action, handle_file_list_action, handle_help_action, handle_mouse_event,
     handle_search_action, handle_submit_action_picker_action, handle_submit_confirm_action,
     handle_submit_resolver_action, handle_summary_action, handle_theme_picker_action,
-    handle_visual_action,
+    handle_visual_action, open_target_selector,
 };
 use tuicr::input::{
     Action, map_file_tree_mode_with_q_quits, map_file_tree_prompt_mode,
@@ -681,6 +681,11 @@ fn main() -> anyhow::Result<()> {
                             // `<leader>s` toggles the commit selector pane.
                             crossterm::event::KeyCode::Char('s') => {
                                 app.toggle_commit_selector();
+                                continue;
+                            }
+                            // `<leader>t` opens the review target selector, like `:commits`.
+                            crossterm::event::KeyCode::Char('t') => {
+                                open_target_selector(&mut app, app::TargetTab::Local);
                                 continue;
                             }
                             crossterm::event::KeyCode::Char('f') => {

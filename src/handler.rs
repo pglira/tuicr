@@ -623,6 +623,24 @@ pub fn handle_summary_action(app: &mut App, action: Action) {
     }
 }
 
+/// Open the review target selector on `tab`, as `:commits`, `:prs`,
+/// `:sessions`, and `<leader>t` do.
+///
+/// Returns `false` and shows the error in the message bar when the selector
+/// cannot load its rows.
+pub fn open_target_selector(app: &mut App, tab: TargetTab) -> bool {
+    let Err(e) = app.enter_target_selector(tab) else {
+        return true;
+    };
+    let message = match tab {
+        TargetTab::Local => format!("Failed to load commits: {e}"),
+        TargetTab::PullRequests => format!("Failed to open PR selector: {e}"),
+        TargetTab::Sessions => format!("Failed to open session selector: {e}"),
+    };
+    app.set_error(message);
+    false
+}
+
 /// Handle actions in Command mode (text input for :commands)
 pub fn handle_command_action(app: &mut App, action: Action) {
     match action {
@@ -984,21 +1002,10 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
             CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::Targets(tab) => {
-            let result = app.enter_target_selector(tab);
-            match (tab, result) {
-                (_, Ok(())) => CommandAfterDispatch::KeepMode,
-                (TargetTab::Local, Err(e)) => {
-                    app.set_error(format!("Failed to load commits: {e}"));
-                    CommandAfterDispatch::ExitCommandMode
-                }
-                (TargetTab::PullRequests, Err(e)) => {
-                    app.set_error(format!("Failed to open PR selector: {e}"));
-                    CommandAfterDispatch::ExitCommandMode
-                }
-                (TargetTab::Sessions, Err(e)) => {
-                    app.set_error(format!("Failed to open session selector: {e}"));
-                    CommandAfterDispatch::ExitCommandMode
-                }
+            if open_target_selector(app, tab) {
+                CommandAfterDispatch::KeepMode
+            } else {
+                CommandAfterDispatch::ExitCommandMode
             }
         }
         CommandKind::SubmitPicker => {

@@ -251,6 +251,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                format!("  {leader}t        "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Open the review target selector (also `:commits`)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 format!("  {leader}f        "),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -783,7 +790,9 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  :commits  ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Open the selector on Local (commits, staged/unstaged)"),
+            Span::raw(format!(
+                "Open the selector on Local (commits, staged/unstaged; {leader}t)"
+            )),
         ]),
         Line::from(vec![
             Span::styled(
