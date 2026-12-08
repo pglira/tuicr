@@ -42,7 +42,9 @@ fn hunk(start: u32, count: u32) -> DiffHunk {
             content: format!("line {}", start + i),
             old_lineno: Some(start + i),
             new_lineno: Some(start + i),
+            raw_content: None,
             highlighted_spans: None,
+            stage: None,
         })
         .collect();
     DiffHunk {
@@ -370,6 +372,30 @@ fn pr_editor_target_prefers_a_worktree_copy_of_the_pr_revision() {
     let target = app.take_pending_editor_target().expect("editor target");
     assert_eq!(target.path, path);
     assert_eq!(target.label, "main.rs");
+}
+
+/// A file the PR deletes only exists at the base, so its snapshot must live in
+/// the directory named for the base SHA, not the head SHA.
+#[test]
+fn pr_editor_target_snapshots_a_deleted_file_under_the_base_sha() {
+    let base = tempfile::tempdir().expect("tempdir");
+    crate::app::editor_target::TEST_BASE.with(|b| *b.borrow_mut() = Some(base.path().join("s")));
+    let mut deleted = file("gone.rs", vec![hunk(1, 1)]);
+    deleted.status = FileStatus::Deleted;
+    deleted.old_path = deleted.new_path.take();
+    let (mut app, head_sha, base_sha) = pr_app(FakeForgeBackend::serving(None), vec![deleted]);
+
+    app.queue_editor_for_focused_item();
+    crate::app::editor_target::TEST_BASE.with(|b| *b.borrow_mut() = None);
+
+    let target = app.take_pending_editor_target().expect("editor target");
+    let path = target.path.display().to_string();
+    assert!(path.contains(&base_sha), "{path}");
+    assert!(!path.contains(&head_sha), "{path}");
+    assert_eq!(
+        fs::read_to_string(&target.path).unwrap(),
+        revision_content(&base_sha)
+    );
 }
 
 #[test]
@@ -727,4 +753,27 @@ fn reviewed_banner_keeps_annotations_aligned_with_rendered_rows() {
         app.line_annotations.get(app.diff_state.cursor_line),
         Some(AnnotatedLine::HunkHeader { .. })
     ));
+}
+
+#[test]
+fn jump_to_top_stays_in_current_file_in_single_file_view() {
+    let files = vec![
+        file("alpha.rs", vec![hunk(1, 5)]),
+        file("beta.rs", vec![hunk(1, 40)]),
+    ];
+    let mut app = app_with(files);
+    app.toggle_single_file_view();
+    app.jump_to_file(1);
+    app.jump_to_bottom();
+    assert_eq!(app.diff_state.current_file_idx, 1);
+    assert!(app.diff_state.cursor_line > app.calculate_file_scroll_offset(1));
+
+    app.jump_to_top();
+
+    assert_eq!(app.diff_state.current_file_idx, 1);
+    assert_eq!(
+        app.diff_state.cursor_line,
+        app.calculate_file_scroll_offset(1)
+    );
+    assert_eq!(app.diff_state.scroll_offset, 0);
 }

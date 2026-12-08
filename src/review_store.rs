@@ -8,6 +8,11 @@ use crate::persistence::manifest::{ManifestEntry, ManifestKind};
 use crate::persistence::storage;
 pub use crate::persistence::storage::DeleteOutcome;
 
+pub(crate) use crate::persistence::storage::{
+    PruneCriterion as ReviewPruneCriterion, RemoveSessionOutcome as RemoveReviewOutcome,
+    SessionCleanupEntry as SessionCleanup,
+};
+
 /// File-backed access to persisted tuicr review sessions.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewStore {
@@ -134,10 +139,43 @@ impl ReviewStore {
         storage::delete_inactive_session_in_dir(session_ref.path(), &reviews_dir)
     }
 
+    /// Delete a persisted session this process itself has open.
+    ///
+    /// The registration this process wrote does not block the delete, while a
+    /// registration from any other live tuicr still reports
+    /// [`DeleteOutcome::Active`]. The owning TUI must also drop its in-memory
+    /// copy (as the Sessions tab does), or its next save writes the review
+    /// back.
+    pub fn delete_open_review(&self, session_ref: &SessionRef) -> Result<DeleteOutcome> {
+        let reviews_dir = self.reviews_dir()?;
+        storage::delete_inactive_session_except_own_pid_in_dir(session_ref.path(), &reviews_dir)
+    }
+
     /// Save a session through this store's storage root.
     pub fn save_review(&self, session: &ReviewSession) -> Result<SessionRef> {
         let reviews_dir = self.reviews_dir()?;
         storage::save_session_in_dir(session, &reviews_dir).map(SessionRef::from_path)
+    }
+
+    /// Remove one inactive persisted session, optionally protecting non-empty state.
+    pub(crate) fn remove_review(
+        &self,
+        session_ref: &SessionRef,
+        if_empty: bool,
+    ) -> Result<RemoveReviewOutcome> {
+        let reviews_dir = self.reviews_dir()?;
+        storage::remove_review_session_in_dir(session_ref.path(), &reviews_dir, if_empty)
+    }
+
+    /// Remove every persisted session in scope that matches `criterion`.
+    pub(crate) fn prune_reviews(
+        &self,
+        selector: Option<&Path>,
+        criterion: ReviewPruneCriterion,
+        dry_run: bool,
+    ) -> Result<Vec<SessionCleanup>> {
+        let reviews_dir = self.reviews_dir()?;
+        storage::prune_review_sessions_in_dir(&reviews_dir, selector, criterion, dry_run)
     }
 
     fn reviews_dir(&self) -> Result<PathBuf> {
@@ -162,6 +200,7 @@ fn summary_from_entry(
         ManifestKind::Local => SessionKind::Local,
         ManifestKind::Pr { .. } => SessionKind::Pr,
     };
+    let slug = storage::session_slug_from_manifest(slug, &entry.kind, &path);
     SessionSummary {
         session_ref: SessionRef::from_path(path),
         slug,
@@ -564,5 +603,230 @@ mod tests {
 
         let listed = store.list_sessions_for_repo(&repo).unwrap();
         assert_eq!(listed[0].comment_count, 1);
+    }
+
+    #[test]
+    fn should_forward_remove_policy_and_receipt_in_the_configured_root() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let reviews_dir = temp.path().join("reviews");
+        let store = ReviewStore::with_reviews_dir(&reviews_dir);
+        let mut session = test_session(repo.clone());
+        session.review_comments.push(Comment::new(
+            "keep me".to_string(),
+            CommentType::from_id("note"),
+            None,
+        ));
+        let session_ref = store.save_review(&session).unwrap();
+        assert!(session_ref.path().starts_with(&reviews_dir));
+        let listed = store.list_sessions_for_repo(&repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        let expected = SessionCleanup {
+            slug: listed[0].slug.clone(),
+            path: session_ref.path().to_path_buf(),
+            updated_at: session.updated_at,
+            active: false,
+        };
+        storage::mark_session_active_in_dir(&session, session_ref.path(), &reviews_dir).unwrap();
+
+        assert_eq!(
+            store.remove_review(&session_ref, false).unwrap(),
+            RemoveReviewOutcome::Active
+        );
+        assert!(session_ref.path().exists());
+        storage::clear_active_session_for_pid_in_dir(&reviews_dir).unwrap();
+        assert_eq!(
+            store.remove_review(&session_ref, true).unwrap(),
+            RemoveReviewOutcome::NotEmpty
+        );
+        assert!(session_ref.path().exists());
+        assert_eq!(
+            store.remove_review(&session_ref, false).unwrap(),
+            RemoveReviewOutcome::Removed(expected)
+        );
+        assert!(!session_ref.path().exists());
+        assert!(store.list_sessions_for_repo(&repo).unwrap().is_empty());
+        assert_eq!(
+            store.remove_review(&session_ref, false).unwrap(),
+            RemoveReviewOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn should_forward_tui_ownership_policy_and_delete_outcomes() {
+        let temp = tempdir().unwrap();
+        let reviews_dir = temp.path().join("reviews");
+        let store = ReviewStore::with_reviews_dir(&reviews_dir);
+        let session = test_session(temp.path().to_path_buf());
+        let session_ref = store.save_review(&session).unwrap();
+        storage::mark_session_active_in_dir(&session, session_ref.path(), &reviews_dir).unwrap();
+        assert_eq!(
+            store.delete_review(&session_ref).unwrap(),
+            DeleteOutcome::Active
+        );
+        assert!(session_ref.path().exists());
+        assert_eq!(
+            store.delete_open_review(&session_ref).unwrap(),
+            DeleteOutcome::Deleted
+        );
+        assert!(!session_ref.path().exists());
+        assert!(store.list_all_sessions().unwrap().is_empty());
+        assert_eq!(
+            store.delete_review(&session_ref).unwrap(),
+            DeleteOutcome::Missing
+        );
+    }
+
+    #[test]
+    fn should_forward_prune_selector_criterion_preview_and_results() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let other_repo = temp.path().join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let mut empty = test_session(repo.clone());
+        empty.updated_at = cutoff - chrono::Duration::days(1);
+        let empty_ref = store.save_review(&empty).unwrap();
+        let mut commented = empty.clone();
+        commented.base_commit = "commented".to_string();
+        commented.review_comments.push(Comment::new(
+            "keep until age prune".to_string(),
+            CommentType::from_id("note"),
+            None,
+        ));
+        let commented_ref = store.save_review(&commented).unwrap();
+        let mut other = test_session(other_repo.clone());
+        other.updated_at = empty.updated_at;
+        let other_ref = store.save_review(&other).unwrap();
+        let mut boundary = empty.clone();
+        boundary.base_commit = "boundary".to_string();
+        boundary.updated_at = cutoff;
+        boundary.review_comments = commented.review_comments.clone();
+        let boundary_ref = store.save_review(&boundary).unwrap();
+
+        let preview = store
+            .prune_reviews(Some(&repo), ReviewPruneCriterion::Empty, true)
+            .unwrap();
+        assert_eq!(preview.len(), 1);
+        let listed = store.list_sessions_for_repo(&repo).unwrap();
+        let empty_row = listed
+            .iter()
+            .find(|row| row.session_ref == empty_ref)
+            .unwrap();
+        assert_eq!(
+            preview[0],
+            SessionCleanup {
+                slug: empty_row.slug.clone(),
+                path: empty_ref.path().to_path_buf(),
+                updated_at: empty.updated_at,
+                active: false,
+            }
+        );
+        assert!(
+            empty_ref.path().exists() && commented_ref.path().exists() && other_ref.path().exists()
+        );
+        let removed = store
+            .prune_reviews(Some(&repo), ReviewPruneCriterion::Empty, false)
+            .unwrap();
+        assert_eq!(removed, preview);
+        assert!(!empty_ref.path().exists());
+        assert!(commented_ref.path().exists() && other_ref.path().exists());
+
+        let removed = store
+            .prune_reviews(None, ReviewPruneCriterion::UpdatedBefore(cutoff), false)
+            .unwrap();
+        assert_eq!(
+            removed
+                .iter()
+                .map(|entry| entry.path.as_path())
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([commented_ref.path(), other_ref.path()])
+        );
+        assert!(!commented_ref.path().exists() && !other_ref.path().exists());
+        assert!(boundary_ref.path().exists());
+    }
+
+    #[test]
+    fn should_propagate_cli_cleanup_registry_read_errors() {
+        let temp = tempdir().unwrap();
+        let reviews_dir = temp.path().join("reviews");
+        let store = ReviewStore::with_reviews_dir(&reviews_dir);
+        let session_ref = store
+            .save_review(&test_session(temp.path().to_path_buf()))
+            .unwrap();
+        std::fs::write(
+            reviews_dir.join("active_sessions.json"),
+            b"{ invalid registry",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.remove_review(&session_ref, false),
+            Err(TuicrError::CorruptedSession(_))
+        ));
+        assert!(matches!(
+            store.prune_reviews(None, ReviewPruneCriterion::Empty, true),
+            Err(TuicrError::CorruptedSession(_))
+        ));
+        assert!(session_ref.path().exists());
+    }
+}
+
+#[cfg(test)]
+mod list_slug_tests {
+    use super::*;
+    use crate::forge::traits::{ForgeRepository, PrSessionKey};
+    use crate::model::SessionDiffSource;
+
+    // A legacy hostless manifest entry of a non-default host must be listed
+    // with a slug that `resolve_pr_session` accepts (list -> --session flow).
+    #[test]
+    fn should_report_resolvable_slug_for_legacy_non_default_host_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("reviews");
+        let key = PrSessionKey::new(ForgeRepository::github("ghe.internal", "o", "r"), 42, "abc");
+        let mut session = ReviewSession::new(
+            PathBuf::from("forge:ghe.internal/o/r"),
+            "abc".to_string(),
+            Some("b".to_string()),
+            SessionDiffSource::PullRequest,
+        );
+        session.pr_session_key = Some(key.clone());
+        let target = storage::legacy_pr_target(&key);
+        let path = dir.join(&target.relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&session).unwrap()).unwrap();
+        let entry = crate::persistence::manifest::entry_from_session(
+            &session,
+            target.relative,
+            target.anchor,
+        );
+        let mut m = crate::persistence::manifest::load_manifest(&dir).unwrap_or_default();
+        m.upsert(target.manifest_slug, entry);
+        crate::persistence::manifest::save_manifest(&dir, &m).unwrap();
+
+        let store = ReviewStore::with_reviews_dir(&dir);
+        let listed = store.list_all_sessions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slug, "gh:o/r/pr/42@ghe.internal");
+        let resolved = store.resolve_pr_session(&listed[0].slug).unwrap();
+        assert_eq!(resolved.map(|r| r.path().to_path_buf()), Some(path.clone()));
+
+        let preview = store
+            .prune_reviews(None, ReviewPruneCriterion::Empty, true)
+            .unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].path, path);
+        assert_eq!(preview[0].slug, listed[0].slug);
+
+        let RemoveReviewOutcome::Removed(removed) =
+            store.remove_review(&listed[0].session_ref, false).unwrap()
+        else {
+            panic!("expected the legacy review to be removed");
+        };
+        assert_eq!(removed, preview[0]);
     }
 }

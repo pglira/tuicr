@@ -100,7 +100,16 @@ One rejection comes from the server itself, since tuicr cannot know it in
 advance: you cannot approve or request changes on your own pull request. tuicr
 surfaces Gitea's message rather than reporting success.
 
+## Draft state
+
+Gitea marks a pull request work in progress by a title prefix. `:ready` strips a leading `WIP:` or
+`[WIP]` (case-insensitive) from the title, and `:draft` prepends `WIP: ` unless one is already there.
+Both ask for confirmation first, and the new title shows without a reload. An instance with custom `WORK_IN_PROGRESS_PREFIXES` may keep the PR in progress; tuicr then
+reports that the draft state did not change.
+
 ## Limitations
+
+- Gitea collections (PRs, files, reviews) are read up to 200 pages and beyond that the call fails with an explicit error rather than returning a partial list.
 
 **Multi-line comments collapse to a single line.** Gitea's review API takes one
 line number per comment and has no range form. A comment on a visual selection
@@ -117,11 +126,14 @@ a cross-repository search endpoint that returns issues rather than pulls, so
 those rows carry no branch names and the selector's branch-name filter does not
 match against them.
 
-**Commit-range diffs on exotic filenames need a local clone.** Gitea's compare
-endpoint returns a raw diff with no structured file list, so tuicr reads file
-paths out of the diff headers. Git quotes paths containing control characters or
-non-ASCII bytes, which tuicr does not unquote; run tuicr from a clone and the
-range diff is computed locally instead.
+**Commit-range diffs need a local clone.** Gitea's compare endpoint returns a raw
+diff with no structured file list, and tuicr never trusts patch headers for file
+paths. Reviewing a commit range therefore runs `git diff` in a clone whose remote
+matches the PR's repository. If either commit is missing, tuicr runs
+`git fetch --no-tags <remote> refs/pull/<n>/head` first; the result lands in
+`FETCH_HEAD` only, so no branch, tag or tracking ref moves. Outside a clone, or if
+the commits are still absent afterwards (for example after a force-push), the range
+fails with an error asking you to fetch them.
 
 ## Troubleshooting
 

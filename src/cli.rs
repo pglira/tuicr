@@ -4,8 +4,9 @@
 //! POJO the rest of the binary consumes. Conversion lives in `From<Cli>`.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 use crate::theme::{AppearanceArg, ThemeArg};
 
@@ -24,15 +25,18 @@ pub struct CliArgs {
     pub working_tree: bool,
     /// Filter diff to a specific file or directory path.
     pub path_filter: Option<String>,
-    /// Open a single file or directory for annotation (no VCS required).
-    pub file_path: Option<String>,
+    /// Open a file or directory, or include draft files in a Git revision review.
+    pub file_paths: Vec<String>,
     /// Whole-repo annotation mode.
     pub all_files: bool,
+    pub stdin: bool,
     /// Source line (new side) to put the cursor on at startup.
     pub start_line: Option<u32>,
     /// Direct PR target from `tuicr pr <target>`.
     pub pr_target: Option<String>,
-    /// Override the GitHub repo used for PR operations.
+    /// `tuicr pr` without a target: review the PR for the current branch.
+    pub pr_current_branch: bool,
+    /// Override the forge repo used for PR operations.
     pub repo_url: Option<String>,
     /// Use a named VCS remote for PR operations.
     pub remote: Option<String>,
@@ -48,7 +52,7 @@ pub struct CliArgs {
 #[command(
     name = "tuicr",
     version,
-    about = "A code review TUI with vim keybindings. Export to GitHub or clipboard.",
+    about = "A code review TUI with vim keybindings. Submit to GitHub, GitLab, Gitea, Bitbucket, Azure DevOps, or Gerrit, or export to the clipboard.",
     after_help = "Press ? in the application for keybinding help.",
     disable_help_subcommand = true
 )]
@@ -87,7 +91,7 @@ struct TuiOptions {
         long = "path",
         value_name = "PATH",
         value_parser = non_empty_path,
-        conflicts_with_all = ["file_path", "all_files"],
+        conflicts_with_all = ["file_paths", "all_files"],
     )]
     path_filter: Option<String>,
 
@@ -97,18 +101,18 @@ struct TuiOptions {
         short = 'w',
         long = "working-tree",
         action = ArgAction::SetTrue,
-        conflicts_with_all = ["file_path", "all_files"],
+        conflicts_with_all = ["file_paths", "all_files"],
     )]
     working_tree: bool,
 
-    /// Open a file or directory for annotation (no VCS required).
+    /// Annotate a file or directory. With a Git -r range, add untracked files (repeatable).
     #[arg(
         long = "file",
         value_name = "PATH",
         value_parser = non_empty_path,
-        conflicts_with_all = ["path_filter", "revisions", "working_tree", "all_files"],
+        conflicts_with_all = ["path_filter", "working_tree", "all_files"],
     )]
-    file_path: Option<String>,
+    file_paths: Vec<String>,
 
     /// Start with the cursor on this line of the file (new side). Requires
     /// --file or --path; with several files, applies to the first.
@@ -120,9 +124,17 @@ struct TuiOptions {
         short = 'A',
         long = "all-files",
         action = ArgAction::SetTrue,
-        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_path"],
+        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_paths"],
     )]
     all_files: bool,
+
+    /// Read a unified diff from stdin (for use as `pager.diff`).
+    #[arg(
+        long = "stdin",
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_paths", "all_files"],
+    )]
+    stdin: bool,
 
     /// Output to stdout instead of clipboard when exporting.
     #[arg(long = "stdout", action = ArgAction::SetTrue)]
@@ -132,8 +144,9 @@ struct TuiOptions {
     #[arg(long = "no-update-check", action = ArgAction::SetTrue)]
     no_update_check: bool,
 
-    /// Override the forge repo for PR operations. Accepts GitHub, GitLab, or
-    /// Azure DevOps URLs (HTTPS, SCP-style SSH, or ssh:// forms).
+    /// Override the forge repo for PR operations. Accepts GitHub, GitLab,
+    /// Gitea, Bitbucket, Azure DevOps, or Gerrit URLs (HTTPS, SCP-style SSH,
+    /// or ssh:// forms).
     #[arg(
         long = "repo-url",
         value_name = "URL",
@@ -155,7 +168,7 @@ struct TuiOptions {
 enum Subcmd {
     /// Open the interactive TUI.
     Tui(TuiCommand),
-    /// Review a GitHub pull request or GitLab merge request.
+    /// Review a pull request, merge request, or Gerrit change.
     #[command(visible_alias = "mr")]
     Pr(PrCommand),
     /// Inspect or update persisted review sessions.
@@ -184,15 +197,16 @@ struct TuiCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 enum TuiSubcmd {
-    /// Review a GitHub pull request or GitLab merge request in the TUI.
+    /// Review a pull request, merge request, or Gerrit change in the TUI.
     #[command(visible_alias = "mr")]
     Pr(PrCommand),
 }
 
 #[derive(Args, Debug, Clone, Default)]
 struct PrCommand {
-    /// PR target: <number>, <owner/repo#N>, or a PR URL.
-    target: String,
+    /// PR target: <number>, <owner/repo#N>, or a PR URL. Defaults to the PR
+    /// for the current branch.
+    target: Option<String>,
 
     #[command(flatten)]
     options: TuiOptions,
@@ -326,6 +340,70 @@ pub enum ReviewCommand {
         #[arg(long, value_name = "PATH|OWNER/REPO", default_value = ".")]
         repo: PathBuf,
     },
+
+    /// Delete one persisted review session.
+    #[command(
+        alias = "remove",
+        long_about = "Delete one persisted review session. Active sessions are rejected; close their TUI before deleting them."
+    )]
+    Rm {
+        /// Session slug from `tuicr review list` (local or PR), or path to a
+        /// session JSON file.
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+
+        /// Context for resolving a local session slug. Ignored for PR slugs
+        /// and JSON paths.
+        #[arg(long, value_name = "PATH|OWNER/REPO", default_value = ".")]
+        repo: PathBuf,
+
+        /// Delete only if the session has no comments or reviewed files/hunks.
+        #[arg(long)]
+        empty: bool,
+    },
+
+    /// Delete persisted sessions that match an age or emptiness criterion.
+    #[command(
+        long_about = "Delete persisted sessions matching exactly one criterion. Active sessions are skipped, including in dry runs.",
+        group(
+            ArgGroup::new("criterion")
+                .required(true)
+                .multiple(false)
+                .args(["empty", "older_than"])
+        ),
+        group(
+            ArgGroup::new("scope")
+                .multiple(false)
+                .args(["repo", "all"])
+        )
+    )]
+    Prune {
+        /// Select sessions with no comments or reviewed files/hunks.
+        #[arg(long)]
+        empty: bool,
+
+        /// Select sessions last updated more than DURATION ago.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = humantime::parse_duration
+        )]
+        older_than: Option<Duration>,
+
+        /// Limit pruning to sessions for PATH|OWNER/REPO. Defaults to the
+        /// current directory; cannot be combined with --all. Shorthand must
+        /// identify one repository; ambiguous selectors are rejected.
+        #[arg(long, value_name = "PATH|OWNER/REPO")]
+        repo: Option<PathBuf>,
+
+        /// Prune sessions across all repositories instead of using --repo.
+        #[arg(long)]
+        all: bool,
+
+        /// Print matching sessions without deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Diff side accepted by `tuicr review add --side`.
@@ -338,8 +416,7 @@ pub enum LineSideArg {
 
 impl From<Cli> for CliArgs {
     fn from(cli: Cli) -> Self {
-        let (options, pr_target, review_command, update_version, update_command) = match cli.command
-        {
+        let (options, pr, review_command, update_version, update_command) = match cli.command {
             Some(Subcmd::Tui(command)) => match command.command {
                 Some(TuiSubcmd::Pr(pr)) => (
                     cli.tui_options.merge(command.options).merge(pr.options),
@@ -377,10 +454,12 @@ impl From<Cli> for CliArgs {
             revisions: options.revisions,
             working_tree: options.working_tree,
             path_filter: options.path_filter,
-            file_path: options.file_path,
+            file_paths: options.file_paths,
             all_files: options.all_files,
+            stdin: options.stdin,
             start_line: options.start_line,
-            pr_target,
+            pr_current_branch: matches!(pr, Some(None)),
+            pr_target: pr.flatten(),
             repo_url: options.repo_url,
             remote: options.remote,
             review_command,
@@ -399,25 +478,36 @@ impl TuiOptions {
             || self.revisions.is_some()
             || self.working_tree
             || self.path_filter.is_some()
-            || self.file_path.is_some()
+            || !self.file_paths.is_empty()
             || self.start_line.is_some()
             || self.all_files
+            || self.stdin
             || self.repo_url.is_some()
             || self.remote.is_some()
     }
 
-    fn merge(self, later: TuiOptions) -> Self {
+    fn merge(mut self, later: TuiOptions) -> Self {
+        let revisions = later.revisions.or(self.revisions);
+        let file_paths = if revisions.is_some() {
+            self.file_paths.extend(later.file_paths);
+            self.file_paths
+        } else if later.file_paths.is_empty() {
+            self.file_paths
+        } else {
+            later.file_paths
+        };
         Self {
             theme: later.theme.or(self.theme),
             appearance: later.appearance.or(self.appearance),
             stdout: self.stdout || later.stdout,
             no_update_check: self.no_update_check || later.no_update_check,
-            revisions: later.revisions.or(self.revisions),
+            revisions,
             working_tree: self.working_tree || later.working_tree,
             path_filter: later.path_filter.or(self.path_filter),
-            file_path: later.file_path.or(self.file_path),
+            file_paths,
             start_line: later.start_line.or(self.start_line),
             all_files: self.all_files || later.all_files,
+            stdin: self.stdin || later.stdin,
             repo_url: later.repo_url.or(self.repo_url),
             remote: later.remote.or(self.remote),
         }
@@ -438,16 +528,57 @@ impl Cli {
             )),
             _ => {
                 let args: CliArgs = self.into();
-                if args.start_line.is_some() && args.pr_target.is_some() {
+                let pr_mode = args.pr_target.is_some() || args.pr_current_branch;
+                if args.start_line.is_some() && pr_mode {
                     return Err(clap::Error::raw(
                         clap::error::ErrorKind::ArgumentConflict,
                         "--line cannot be used with `tuicr pr`\n",
                     ));
                 }
-                if args.start_line.is_some()
-                    && args.file_path.is_none()
-                    && args.path_filter.is_none()
+                if pr_mode {
+                    for (flag, given) in [
+                        ("--revisions", args.revisions.is_some()),
+                        ("--working-tree", args.working_tree),
+                        ("--path", args.path_filter.is_some()),
+                        ("--file", !args.file_paths.is_empty()),
+                        ("--all-files", args.all_files),
+                        ("--stdin", args.stdin),
+                    ] {
+                        if given {
+                            return Err(clap::Error::raw(
+                                clap::error::ErrorKind::ArgumentConflict,
+                                format!("{flag} cannot be used with `tuicr pr`\n"),
+                            ));
+                        }
+                    }
+                }
+                // clap only checks conflicts within one command level, and
+                // the root, `tui` and `pr` levels are merged afterwards.
+                let has_files = !args.file_paths.is_empty();
+                let has_other_scope = args.working_tree || args.path_filter.is_some();
+                if args.stdin
+                    && (args.revisions.is_some() || has_other_scope || has_files || args.all_files)
                 {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "--file, --all-files, --stdin and the diff scope flags (--revisions, --working-tree, --path) cannot be combined\n",
+                    ));
+                }
+                if args.all_files && (args.revisions.is_some() || has_other_scope || has_files)
+                    || has_files && has_other_scope
+                {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "These review scope flags cannot be combined. Use --all-files on its own or pair --file with --revisions\n",
+                    ));
+                }
+                if args.file_paths.len() > 1 && args.revisions.is_none() {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "Repeated --file requires --revisions\n",
+                    ));
+                }
+                if args.start_line.is_some() && !has_files && args.path_filter.is_none() {
                     return Err(clap::Error::raw(
                         clap::error::ErrorKind::MissingRequiredArgument,
                         "--line requires --file or --path\n",
@@ -550,11 +681,82 @@ mod tests {
     }
 
     #[test]
+    fn help_text_names_every_supported_forge() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let root_about = cmd.get_about().expect("root about").to_string();
+        let pr = cmd.find_subcommand("pr").expect("pr subcommand");
+        let pr_about = pr.get_about().expect("pr about").to_string();
+        let repo_url_help = pr
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("repo-url"))
+            .and_then(|arg| arg.get_help())
+            .expect("pr --repo-url help")
+            .to_string();
+        for forge in [
+            "GitHub",
+            "GitLab",
+            "Gitea",
+            "Bitbucket",
+            "Azure DevOps",
+            "Gerrit",
+        ] {
+            assert!(
+                root_about.contains(forge),
+                "root about omits {forge}: {root_about}"
+            );
+            assert!(
+                repo_url_help.contains(forge),
+                "pr --repo-url help omits {forge}: {repo_url_help}"
+            );
+        }
+        // The pr summary names review kinds rather than forges; it must not
+        // regress to a GitHub/GitLab-only description.
+        assert!(
+            !pr_about.contains("GitHub") && pr_about.contains("Gerrit"),
+            "pr about is forge-specific: {pr_about}"
+        );
+    }
+
+    #[test]
     fn should_parse_line_with_file() {
         let parsed = parse_for_test(&["tuicr", "--file", "README.md", "--line", "42"])
             .expect("parse should succeed");
-        assert_eq!(parsed.file_path.as_deref(), Some("README.md"));
+        assert_eq!(parsed.file_paths, ["README.md"]);
         assert_eq!(parsed.start_line, Some(42));
+    }
+
+    #[test]
+    fn should_collect_revision_drafts_across_command_levels() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "--file",
+            ".drafts/description.md",
+            "tui",
+            "-r",
+            "main..HEAD",
+            "--file",
+            "notes.md",
+            "--file",
+            "checklist.md",
+        ])
+        .expect("revision review accepts multiple draft paths");
+        assert_eq!(parsed.revisions.as_deref(), Some("main..HEAD"));
+        assert_eq!(
+            parsed.file_paths,
+            [".drafts/description.md", "notes.md", "checklist.md"]
+        );
+    }
+
+    #[test]
+    fn should_preserve_standalone_file_option_across_command_levels() {
+        let parsed = parse_for_test(&["tuicr", "--file", "first.md", "tui", "--file", "second.md"])
+            .expect("the later standalone file wins");
+        assert_eq!(parsed.file_paths, ["second.md"]);
+
+        let err = parse_for_test(&["tuicr", "--file", "one.md", "--file", "two.md"])
+            .expect_err("repeatable files require a revision");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -601,6 +803,40 @@ mod tests {
                     .contains("--line cannot be used with `tuicr pr`")
             );
         }
+    }
+
+    #[test]
+    fn should_reject_conflicting_flags_split_across_levels() {
+        for args in [
+            &["tuicr", "-A", "tui", "--file", "f.md"][..],
+            &["tuicr", "--file", "f.md", "tui", "--path", "src/"][..],
+            &["tuicr", "-r", "HEAD", "tui", "-A"][..],
+            &["tuicr", "-w", "tui", "--file", "f.md"][..],
+        ] {
+            let err = parse_for_test(args).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_local_only_flags_with_pr_subcommand() {
+        for args in [
+            &["tuicr", "pr", "125", "--file", "f.md"][..],
+            &["tuicr", "pr", "125", "-A"][..],
+            &["tuicr", "pr", "125", "-p", "src/"][..],
+            &["tuicr", "pr", "125", "-r", "HEAD~2..HEAD", "-w"][..],
+            &["tuicr", "-w", "pr", "125"][..],
+        ] {
+            let err = parse_for_test(args).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_allow_revisions_with_working_tree() {
+        let parsed =
+            parse_for_test(&["tuicr", "-r", "HEAD~2..HEAD", "tui", "-w"]).expect("should parse");
+        assert!(parsed.working_tree);
     }
 
     #[test]
@@ -810,10 +1046,11 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_file_combined_with_revisions() {
-        let err = parse_for_test(&["tuicr", "--file", "f.md", "-r", "HEAD~1.."])
-            .expect_err("parse should fail");
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    fn should_allow_file_combined_with_revisions() {
+        let parsed = parse_for_test(&["tuicr", "--file", "f.md", "-r", "HEAD~1.."])
+            .expect("revision review accepts a draft");
+        assert_eq!(parsed.file_paths, ["f.md"]);
+        assert_eq!(parsed.revisions.as_deref(), Some("HEAD~1.."));
     }
 
     #[test]
@@ -928,9 +1165,37 @@ mod tests {
     }
 
     #[test]
-    fn should_error_when_pr_target_is_missing() {
-        let err = parse_for_test(&["tuicr", "pr"]).expect_err("parse should fail");
-        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    fn should_use_current_branch_when_pr_target_is_missing() {
+        for argv in [
+            &["tuicr", "pr"][..],
+            &["tuicr", "mr"],
+            &["tuicr", "tui", "pr"],
+            &["tuicr", "pr", "--theme", "dark"],
+        ] {
+            let parsed = parse_for_test(argv).expect("parse should succeed");
+            assert_eq!(parsed.pr_target, None, "{argv:?}");
+            assert!(parsed.pr_current_branch, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn should_not_use_current_branch_when_pr_target_is_given() {
+        let parsed = parse_for_test(&["tuicr", "pr", "125"]).expect("parse should succeed");
+        assert!(!parsed.pr_current_branch);
+        let parsed = parse_for_test(&["tuicr"]).expect("parse should succeed");
+        assert!(!parsed.pr_current_branch);
+    }
+
+    #[test]
+    fn should_reject_local_review_flags_with_current_branch_pr() {
+        for flag in [&["-w"][..], &["-r", "HEAD~1"], &["--file", "a.rs"], &["-A"]] {
+            let mut argv = vec!["tuicr", "pr"];
+            argv.extend_from_slice(flag);
+            let err = parse_for_test(&argv).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{argv:?}");
+        }
+        let err = parse_for_test(&["tuicr", "pr", "--line", "3"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -1274,6 +1539,147 @@ mod tests {
     }
 
     #[test]
+    fn should_reject_force_for_session_cleanup() {
+        for args in [
+            vec![
+                "tuicr",
+                "review",
+                "rm",
+                "--session",
+                "session.json",
+                "--force",
+            ],
+            vec!["tuicr", "review", "prune", "--empty", "--force"],
+        ] {
+            let err = parse_for_test(&args).expect_err("active-session protection has no override");
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
+    fn should_parse_review_rm_command() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "review",
+            "rm",
+            "--session",
+            "agavra/tuicr@main/worktree",
+            "--empty",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Rm {
+                session: "agavra/tuicr@main/worktree".to_string(),
+                repo: PathBuf::from("."),
+                empty: true,
+            })
+        );
+    }
+
+    #[test]
+    fn should_parse_review_prune_older_than_command() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "review",
+            "prune",
+            "--older-than",
+            "30d",
+            "--repo",
+            "agavra/tuicr",
+            "--dry-run",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Prune {
+                empty: false,
+                older_than: Some(Duration::from_secs(30 * 24 * 60 * 60)),
+                repo: Some(PathBuf::from("agavra/tuicr")),
+                all: false,
+                dry_run: true,
+            })
+        );
+    }
+
+    #[test]
+    fn should_parse_review_prune_empty_all_command() {
+        let parsed = parse_for_test(&["tuicr", "review", "prune", "--empty", "--all"])
+            .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Prune {
+                empty: true,
+                older_than: None,
+                repo: None,
+                all: true,
+                dry_run: false,
+            })
+        );
+    }
+
+    #[test]
+    fn should_require_one_review_prune_criterion() {
+        let err = parse_for_test(&["tuicr", "review", "prune"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        let message = err.to_string();
+        assert!(message.contains("<--empty|--older-than <DURATION>>"));
+    }
+
+    #[test]
+    fn should_reject_multiple_review_prune_criteria() {
+        let err = parse_for_test(&["tuicr", "review", "prune", "--empty", "--older-than", "30d"])
+            .expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        let message = err.to_string();
+        assert!(message.contains("<--empty|--older-than <DURATION>>"));
+    }
+
+    #[test]
+    fn should_reject_review_prune_repo_with_all() {
+        let err = parse_for_test(&[
+            "tuicr",
+            "review",
+            "prune",
+            "--empty",
+            "--repo",
+            "agavra/tuicr",
+            "--all",
+        ])
+        .expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert!(
+            err.to_string()
+                .contains("'--repo <PATH|OWNER/REPO>' cannot be used with '--all'")
+        );
+    }
+
+    #[test]
+    fn should_explain_review_prune_scope_and_active_behavior() {
+        let err = parse_for_test(&["tuicr", "review", "prune", "--help"])
+            .expect_err("help exits through clap");
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        assert!(help.contains("matching exactly one criterion"));
+        assert!(help.contains("Defaults to the current directory; cannot be combined with --all"));
+        assert!(help.contains("across all repositories instead of using --repo"));
+        assert!(help.contains("Active sessions are skipped, including in dry runs"));
+        assert!(!help.contains("--force"));
+    }
+
+    #[test]
+    fn should_use_symmetric_empty_flag_for_review_rm() {
+        let err = parse_for_test(&["tuicr", "review", "rm", "--help"])
+            .expect_err("help exits through clap");
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        assert!(help.contains("--empty"));
+        assert!(!help.contains("--if-empty"));
+        assert!(help.contains("Active sessions are rejected"));
+        assert!(!help.contains("--force"));
+    }
+
+    #[test]
     fn should_require_file_for_review_add_line() {
         let err = parse_for_test(&[
             "tuicr",
@@ -1287,5 +1693,18 @@ mod tests {
         ])
         .expect_err("parse should fail");
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn should_parse_stdin_flag() {
+        let parsed = parse_for_test(&["tuicr", "--stdin"]).expect("parse should succeed");
+        assert!(parsed.stdin);
+    }
+
+    #[test]
+    fn should_reject_stdin_combined_with_file() {
+        let err =
+            parse_for_test(&["tuicr", "--stdin", "--file", "x.rs"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 }
