@@ -20,6 +20,17 @@ impl App {
         self.follow_file_list_in_single_file_view();
     }
 
+    pub fn file_list_first(&mut self) {
+        self.file_list_state.select(0);
+        self.follow_file_list_in_single_file_view();
+    }
+
+    pub fn file_list_last(&mut self) {
+        let last_idx = self.build_visible_items().len().saturating_sub(1);
+        self.file_list_state.select(last_idx);
+        self.follow_file_list_in_single_file_view();
+    }
+
     /// In single-file view the diff panel always shows one file at a time,
     /// so navigating the file list with j/k should reveal the highlighted
     /// file immediately instead of waiting for Enter. Skips directories

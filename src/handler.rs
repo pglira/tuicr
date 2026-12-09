@@ -1979,6 +1979,8 @@ pub fn handle_file_list_action(app: &mut App, action: Action) {
         Action::SearchPrev if app.file_tree_search_active() => app.file_tree_search_prev(),
         Action::CursorDown(n) => app.file_list_down(n),
         Action::CursorUp(n) => app.file_list_up(n),
+        Action::GoToTop => app.file_list_first(),
+        Action::GoToBottom => app.file_list_last(),
         Action::ScrollLeft(n) => app.file_list_state.scroll_left(n),
         Action::ScrollRight(n) => app.file_list_state.scroll_right(n),
         Action::MouseScrollDown(n) => app.file_list_viewport_scroll_down(n),

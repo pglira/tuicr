@@ -352,3 +352,19 @@ fn file_list_toggled_off_while_narrow_stays_hidden_when_wider() {
     app.fit_file_list_to_width(120, 100);
     assert!(!app.show_file_list);
 }
+
+#[test]
+fn go_to_top_and_bottom_in_file_list_select_first_and_last_tree_item() {
+    let mut app = app_with(&["src/a.rs", "src/b.rs", "z.rs"]);
+    app.focused_panel = FocusedPanel::FileList;
+    let last = app.build_visible_items().len() - 1;
+    let diff_cursor = app.diff_state.cursor_line;
+
+    crate::handler::handle_file_list_action(&mut app, crate::input::Action::GoToBottom);
+    assert_eq!(app.file_list_state.selected(), last);
+    assert_eq!(app.diff_state.cursor_line, diff_cursor);
+
+    crate::handler::handle_file_list_action(&mut app, crate::input::Action::GoToTop);
+    assert_eq!(app.file_list_state.selected(), 0);
+    assert_eq!(app.diff_state.cursor_line, diff_cursor);
+}

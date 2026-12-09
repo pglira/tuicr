@@ -546,6 +546,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  g/G       ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Select first/last tree item"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  o         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),

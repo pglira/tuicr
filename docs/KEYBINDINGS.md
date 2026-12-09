@@ -89,6 +89,7 @@ Press `?` to open help.
 |-----|--------|
 | `Space` | Toggle expand directory |
 | `Enter` | Expand directory / jump to file in diff |
+| `g` / `G` | Select the first / last tree item |
 | `o` | Expand all directories |
 | `O` | Collapse all directories |
 | `i` | Filter to files matching a regex (include) |
