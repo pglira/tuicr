@@ -1,6 +1,6 @@
 [package]
 name = "tuicr"
-version = "0.30.1"
+version = "0.30.2"
 edition = "2024"
 description = "A code review TUI with vim keybindings: review any diff like a GitHub pull request, right from your terminal."
 license = "MIT"
